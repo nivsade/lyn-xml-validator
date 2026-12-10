@@ -785,7 +785,7 @@ def validate_and_repair(
     # פרטי קשר קבועים / תיקון פרטי קשר בכל הקובץ
     # =========================================================
 
-    DEFAULT_EMAIL = "niv@ssade.co.il"
+    DEFAULT_EMAIL = "hodaya@ssade.co.il"
     DEFAULT_MOBILE = "0500000000"
     DEFAULT_LANDLINE = "048220228"
     DEFAULT_CITY = "חיפה"
