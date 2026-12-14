@@ -156,37 +156,6 @@ def extract_single_sheet_excel(
     return output.getvalue()
 
 
-def prepare_detailed_excel(excel_bytes: bytes) -> bytes:
-    """Keep operational report sheets, without corrections or XSD error logs."""
-    workbook = load_workbook(BytesIO(excel_bytes))
-    excluded = ("תיקונים", "שגיאות XSD", "שגיאות xsd")
-    for sheet_name in list(workbook.sheetnames):
-        if any(term.casefold() in sheet_name.casefold() for term in excluded):
-            if len(workbook.sheetnames) > 1:
-                del workbook[sheet_name]
-    output = BytesIO()
-    workbook.save(output)
-    return output.getvalue()
-
-
-def get_employer_report_filename(tree, suffix: str) -> str:
-    root = tree.getroot()
-    names = root.xpath("//*[local-name()='SHEM-MAASIK']")
-    employer = (names[0].text or "").strip() if names else ""
-    employer = employer or "מעסיק"
-    employer = re.sub(r'[\\/:*?"<>|\r\n]+', ' ', employer).strip().rstrip('.')
-    months = set()
-    for node in root.xpath("//*[local-name()='CHODESH-MASKORET']"):
-        value = (node.text or "").strip()
-        match = re.match(r"^(\d{4})[-/]?(\d{2})", value)
-        if match and 1 <= int(match.group(2)) <= 12:
-            months.add(f"{match.group(2)}{match.group(1)}")
-    month_label = next(iter(months)) if len(months) == 1 else (
-        "מספר חודשי שכר" if months else "חודש לא ידוע"
-    )
-    return f"{employer} {month_label} - {suffix}.xlsx"
-
-
 # ============================================================
 # הגדרות
 # ============================================================
@@ -236,76 +205,6 @@ st.markdown(
 # כותרת
 # ============================================================
 
-mode = st.sidebar.radio('פעולה', ['תיקון קבצים', 'יצירת ממשק שלילי'], key='lyn_mode')
-
-if mode == 'יצירת ממשק שלילי':
-    from decimal import Decimal, ROUND_HALF_UP
-    from negative_service import employer_info, create_negative
-    st.title('יצירת ממשק מעסיקים שלילי')
-    st.info('קובץ השכר משמש לשליפת נתונים בלבד. יש לאמת את פרטי ההפקדה המקורית לפני שידור בקשת החזר.')
-    blank = BASE_DIR / 'employer_declaration_blank.pdf'
-    if blank.exists():
-        st.download_button('הורדת נספח ב׳ – תצהיר מעסיק ריק', blank.read_bytes(), file_name='תצהיר מעסיק - נספח ב.pdf', mime='application/pdf')
-    source = st.file_uploader('העלאת קובץ שכר של אותו מעסיק (XML / DAT)', type=['xml','dat'], key='negative_source')
-    if source is not None:
-        try:
-            info = employer_info(source.getvalue())
-            st.success(f"מעסיק: {info['name']} | מזהה: {info['id']} | תיק ניכויים: {info['withholding']}")
-            if not info['employees']:
-                st.error('לא נמצאו עובדים בקובץ')
-                st.stop()
-            with st.form('negative_form'):
-                employee = st.selectbox('עובד', list(info['employees']), format_func=lambda x: info['employees'][x])
-                fund_options = list(info['funds'])
-                fund = st.selectbox('קופה מהקובץ', fund_options, format_func=lambda x: f'{info["funds"][x]} — {x}')
-                fund_override = st.text_input('קוד מזהה קופה אחר (30 ספרות, רק אם הקופה אינה בקובץ)', '')
-                month = st.text_input('חודש שכר להחזר (MMYYYY)', value='082026')
-                reason = st.selectbox('סיבת הבקשה', ['הפקדה ביתר', 'הפקדה כפולה', 'סיבה אחרת'])
-                reason_code = st.text_input('קוד סיבת החזר לפי המפרט', value='2', help='יש לוודא את קוד הסיבה לפני שידור')
-                total = st.number_input('סכום החזר בש״ח', min_value=0.01, value=1500.0, step=100.0)
-                c1,c2,c3=st.columns(3)
-                with c1: er=st.number_input('תגמולי עובד %', min_value=0.0, value=6.0)
-                with c2: mr=st.number_input('תגמולי מעסיק %', min_value=0.0, value=6.5)
-                with c3: pr=st.number_input('פיצויים %', min_value=0.0, value=6.0)
-                manual=st.checkbox('הזנת סכומים ידנית לכל רכיב')
-                if manual:
-                    a=st.number_input('תגמולי עובד ₪',min_value=0.0,value=486.49)
-                    b=st.number_input('תגמולי מעסיק ₪',min_value=0.0,value=527.02)
-                    c=st.number_input('פיצויים ₪',min_value=0.0,value=486.49)
-                else:
-                    rate=Decimal(str(er+mr+pr))
-                    if rate:
-                        a=float((Decimal(str(total))*Decimal(str(er))/rate).quantize(Decimal('.01'),rounding=ROUND_HALF_UP))
-                        b=float((Decimal(str(total))*Decimal(str(mr))/rate).quantize(Decimal('.01'),rounding=ROUND_HALF_UP))
-                        c=round(total-a-b,2)
-                    else: a=b=c=0
-                    st.caption(f'חלוקה: עובד {a:.2f} ₪ | מעסיק {b:.2f} ₪ | פיצויים {c:.2f} ₪')
-                bc1,bc2,bc3=st.columns(3)
-                with bc1: bank=st.text_input('בנק',value='')
-                with bc2: branch=st.text_input('סניף',value='')
-                with bc3: account=st.text_input('חשבון להחזר',value='')
-                declaration=st.file_uploader('תצהיר מעסיק חתום ומאומת (PDF)',type=['pdf'])
-                approval=st.file_uploader('אישור עובד חתום, אם נדרש (PDF)',type=['pdf'])
-                confirm=st.checkbox('בדקתי את ההפקדה המקורית, פרטי הבנק וסכומי הרכיבים')
-                submitted=st.form_submit_button('הכנת ממשק שלילי לבדיקה')
-            if submitted:
-                if not confirm: st.error('נדרש לאשר את אימות נתוני ההפקדה והבנק')
-                elif abs((a+b+c)-total)>0.01: st.error('סכומי הרכיבים אינם מסתכמים לסכום ההחזר')
-                elif not declaration: st.error('יש לצרף תצהיר מעסיק חתום ומאומת')
-                else:
-                    fund_code=fund_override.strip() or fund
-                    if len(fund_code)!=30 or not fund_code.isdigit():
-                        st.error('קוד הקופה חייב להכיל 30 ספרות')
-                    else:
-                        output, filename=create_negative(source.getvalue(), employee_id=employee, fund_code=fund_code, salary_month=month.strip(), amount_parts=[a,b,c], bank={'bank':bank.strip(),'branch':branch.strip(),'account':account.strip()},reason_code=reason_code.strip(),declaration_filename=declaration.name,employee_approval_filename=approval.name if approval else '')
-                        st.warning('קובץ לבדיקה בלבד: טרם אומת מול XSD ייעודי לממשק שלילי. צירוף התצהיר מתבצע בנפרד במסלקה; ציון שמו ב-XML אינו העלאתו.')
-                        st.download_button('הורדת DAT לבדיקה',output,file_name=filename,mime='application/xml')
-                        st.download_button('הורדת תצהיר מצורף',declaration.getvalue(),file_name=declaration.name,mime='application/pdf')
-                        if approval: st.download_button('הורדת אישור עובד',approval.getvalue(),file_name=approval.name,mime='application/pdf')
-        except Exception as exc:
-            st.error(f'לא ניתן להכין ממשק שלילי: {exc}')
-    st.stop()
-
 st.title("תיקון קובץ XML והפקת טבלת עובדים")
 
 st.caption(
@@ -325,7 +224,7 @@ with st.sidebar:
     employer_option = st.selectbox(
         "סוג מעסיק",
         [
-            "זיהוי אוטומטי לפי מספר המעסיק",
+            "ללא שינוי",
             "ח.פ – קוד 1",
             "עוסק מורשה – קוד 5",
         ],
@@ -508,34 +407,44 @@ report_rows_count = len(
 
 
 # ============================================================
-# שם מעסיק
+# פרטי מעסיק וחודשי שכר
 # ============================================================
 
-employer_name_nodes = fixed_tree.xpath(
-    "//*[local-name()='SHEM-MAASIK']"
-)
-
-employer_name = ""
-
-if employer_name_nodes:
-
-    employer_name = (
-        employer_name_nodes[0].text
-        or ""
-    ).strip()
+def xml_values(tree, tag):
+    return list(dict.fromkeys(
+        node.text.strip()
+        for node in tree.xpath(f"//*[local-name()='{tag}']")
+        if node.text and node.text.strip()
+    ))
 
 
-if employer_name:
+def display_values(values):
+    return " | ".join(values) if values else "לא זוהה"
 
-    st.subheader(
-        f"מעסיק: {employer_name}"
-    )
 
-else:
+employer_names = xml_values(fixed_tree, "SHEM-MAASIK")
+employer_ids = xml_values(fixed_tree, "MISPAR-ZIHUY-MAASIK")
+withholding_ids = xml_values(fixed_tree, "MISPAR-TIK-NIKUIM-MAASIK")
+raw_months = xml_values(fixed_tree, "CHODESH-MASKORET")
+salary_months = list(dict.fromkeys(
+    f"{value[5:7]}/{value[:4]}"
+    if re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])(?:-\d{2})?", value)
+    else value
+    for value in sorted(raw_months)
+))
 
-    st.subheader(
-        "מעסיק: לא זוהה"
-    )
+employer_name = display_values(employer_names)
+st.subheader(f"מעסיק: {employer_name}")
+info1, info2, info3 = st.columns(3)
+with info1:
+    st.caption("ח.פ / מזהה מעסיק")
+    st.write(display_values(employer_ids))
+with info2:
+    st.caption("מספר תיק ניכויים")
+    st.write(display_values(withholding_ids))
+with info3:
+    st.caption("חודש שכר")
+    st.write(display_values(salary_months))
 
 
 # ============================================================
@@ -616,8 +525,6 @@ summary_excel_bytes = extract_single_sheet_excel(
     "סיכום קופות והפקדות",
 )
 
-detailed_excel_bytes = prepare_detailed_excel(excel_bytes)
-
 
 # ============================================================
 # שם בסיס לקבצים
@@ -658,8 +565,10 @@ with b2:
 
     st.download_button(
         "הורדת Excel עובדים והפרשות",
-        data=detailed_excel_bytes,
-        file_name=get_employer_report_filename(fixed_tree, "פירוט מלא"),
+        data=excel_bytes,
+        file_name=(
+            f"{base}_EMPLOYEES_AND_CONTRIBUTIONS.xlsx"
+        ),
         mime=(
             "application/vnd.openxmlformats-officedocument."
             "spreadsheetml.sheet"
