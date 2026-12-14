@@ -157,6 +157,20 @@ def validate_and_repair(
 
     changes: list[Change] = []
 
+    # Known invalid Phoenix comprehensive pension fund identifier (209).
+    fund_id_corrections = {
+        "511751513000000000002090000000": "513026484000000000002090000000",
+    }
+    for idx, node in enumerate(_find_all(root, "KOD-MEZAHE-KUPA-H-P"), start=1):
+        before = _text(node)
+        after = fund_id_corrections.get(before)
+        if after is not None:
+            node.text = after
+            changes.append(Change(
+                "fixed", "fund_id_correction", f"KOD-MEZAHE-KUPA-H-P #{idx}",
+                before, after, "תיקון מזהה הפניקס פנסיה מקיפה (209)",
+            ))
+
     # ערכים קבועים של לין והמסלקה.
     for tag, required in LYN_CONSTANTS.items():
         node = _find_first(root, tag)
@@ -785,7 +799,7 @@ def validate_and_repair(
     # פרטי קשר קבועים / תיקון פרטי קשר בכל הקובץ
     # =========================================================
 
-    DEFAULT_EMAIL = "hodaya@ssade.co.il"
+    DEFAULT_EMAIL = "niv@ssade.co.il"
     DEFAULT_MOBILE = "0500000000"
     DEFAULT_LANDLINE = "048220228"
     DEFAULT_CITY = "חיפה"
