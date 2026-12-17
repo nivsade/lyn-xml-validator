@@ -21,6 +21,8 @@ from xml_service import (
 
 import re
 
+from merge_service import describe_file, merge_files
+
 
 def is_valid_dat_filename(filename: str) -> bool:
     """
@@ -219,6 +221,17 @@ st.caption(
 
 with st.sidebar:
 
+    st.header("מצב עבודה")
+
+    work_mode = st.radio(
+        "בחר מצב",
+        [
+            "תיקון קובץ",
+            "איחוד קבצים של אותו מעסיק",
+        ],
+        label_visibility="collapsed",
+    )
+
     st.header("הגדרות")
 
     employer_option = st.selectbox(
@@ -248,22 +261,157 @@ with st.sidebar:
 # העלאת קובץ
 # ============================================================
 
-uploaded = st.file_uploader(
-    "בחר קובץ XML או DAT",
-    type=[
-        "xml",
-        "dat",
-        "DAT",
-    ],
-)
+is_merged = work_mode == "איחוד קבצים של אותו מעסיק"
 
-if not uploaded:
 
-    st.info(
-        "יש להעלות קובץ כדי להתחיל."
+@st.cache_data(show_spinner="מאחד קבצים...")
+def cached_merge(files: tuple[tuple[str, bytes], ...]):
+    # שמירה במטמון: הקובץ המאוחד (ומספר הקובץ שלו) לא משתנה בכל רענון מסך
+    return merge_files(list(files))
+
+
+if not is_merged:
+
+    uploaded = st.file_uploader(
+        "בחר קובץ XML או DAT",
+        type=[
+            "xml",
+            "dat",
+            "DAT",
+        ],
     )
 
-    st.stop()
+    if not uploaded:
+
+        st.info(
+            "יש להעלות קובץ כדי להתחיל."
+        )
+
+        st.stop()
+
+    source_bytes = uploaded.getvalue()
+    source_name = uploaded.name
+
+else:
+
+    # ========================================================
+    # איחוד כמה קבצים של אותו מעסיק לקובץ אחד
+    # ========================================================
+
+    st.subheader("איחוד קבצים של אותו מעסיק")
+
+    st.caption(
+        "בחר שני קבצים או יותר של אותו מעסיק "
+        "(למשל חודש 10/2026 וחודש 11/2026). "
+        "הקבצים יאוחדו לקובץ אחד, הסכומים יחוברו, "
+        "והקובץ המאוחד יעבור את אותם תיקונים ובדיקות XSD."
+    )
+
+    uploaded_files = st.file_uploader(
+        "בחר קבצי XML או DAT לאיחוד",
+        type=[
+            "xml",
+            "dat",
+            "DAT",
+        ],
+        accept_multiple_files=True,
+    )
+
+    if not uploaded_files:
+
+        st.info(
+            "יש להעלות לפחות שני קבצים של אותו מעסיק."
+        )
+
+        st.stop()
+
+    file_infos = []
+
+    for item in uploaded_files:
+
+        try:
+
+            file_infos.append(
+                describe_file(item.name, item.getvalue())
+            )
+
+        except Exception as exc:
+
+            st.error(
+                f"לא ניתן לקרוא את הקובץ {item.name}: {exc}"
+            )
+
+            st.stop()
+
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "קובץ": info.name,
+                    "מעסיק": " | ".join(info.employer_names),
+                    "ח.פ / מזהה מעסיק": " | ".join(info.employer_ids),
+                    "חודשי שכר": info.months_display,
+                    "סה״כ הפרשות": float(info.total),
+                }
+                for info in file_infos
+            ]
+        ),
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "סה״כ הפרשות": st.column_config.NumberColumn(
+                "סה״כ הפרשות",
+                format="₪ %.2f",
+            )
+        },
+    )
+
+    selected_names = st.multiselect(
+        "קבצים לאיחוד",
+        [item.name for item in uploaded_files],
+        default=[item.name for item in uploaded_files],
+    )
+
+    selected_files = [
+        (item.name, item.getvalue())
+        for item in uploaded_files
+        if item.name in selected_names
+    ]
+
+    if len(selected_files) < 2:
+
+        st.info(
+            "יש לבחור לפחות שני קבצים לאיחוד."
+        )
+
+        st.stop()
+
+    try:
+
+        merge_result = cached_merge(
+            tuple(selected_files)
+        )
+
+    except Exception as exc:
+
+        st.error(
+            f"לא ניתן לאחד את הקבצים: {exc}"
+        )
+
+        st.stop()
+
+    for warning in merge_result.warnings:
+
+        st.warning(warning)
+
+    st.success(
+        f"אוחדו {len(selected_files)} קבצים לקובץ אחד."
+    )
+
+    st.divider()
+
+    source_bytes = merge_result.data
+    source_name = "MERGED.DAT"
 
 
 # ============================================================
@@ -313,7 +461,7 @@ try:
     original_tree = __import__(
         "xml_service"
     ).parse_xml(
-        uploaded.getvalue()
+        source_bytes
     )
 
     original_errors = validate_xsd(
@@ -322,7 +470,7 @@ try:
     )
 
     fixed_tree, changes = validate_and_repair(
-        uploaded.getvalue(),
+        source_bytes,
         employer_id_type=employer_type,
         repair_bank_zeroes=repair_banks,
         accounts=accounts,
@@ -516,6 +664,29 @@ excel_bytes = build_excel(
 )
 
 
+# Excel להורדה: בלי גיליונות תיקונים ושגיאות XSD
+deposits_excel_bytes = build_excel(
+    employee_rows,
+    contribution_rows,
+    change_rows,
+    final_errors,
+    fund_rows=fund_rows,
+    include_audit_sheets=False,
+)
+
+
+def clean_filename(value: str) -> str:
+    """מסיר תווים שאסור שיהיו בשם קובץ ב-Windows."""
+    for char in ['\\', '/', ':', '*', '?', '"', '<', '>', '|']:
+        value = value.replace(char, "")
+    return " ".join(value.split())
+
+
+employer_file_name = clean_filename(
+    employer_names[0] if employer_names else "מעסיק"
+) or "מעסיק"
+
+
 # ============================================================
 # יצירת Excel של סיכום קופות והפקדות בלבד
 # ============================================================
@@ -530,7 +701,7 @@ summary_excel_bytes = extract_single_sheet_excel(
 # שם בסיס לקבצים
 # ============================================================
 
-base = uploaded.name.rsplit(
+base = source_name.rsplit(
     ".",
     1,
 )[0]
@@ -541,8 +712,8 @@ base = uploaded.name.rsplit(
 # ============================================================
 
 b1, b2, b3 = st.columns(3)
-if is_valid_dat_filename(uploaded.name):
-    correct_dat_filename = uploaded.name
+if not is_merged and is_valid_dat_filename(source_name):
+    correct_dat_filename = source_name
 else:
     correct_dat_filename = build_correct_dat_filename(
         fixed_tree
@@ -565,10 +736,8 @@ with b2:
 
     st.download_button(
         "הורדת Excel עובדים והפרשות",
-        data=excel_bytes,
-        file_name=(
-            f"{base}_EMPLOYEES_AND_CONTRIBUTIONS.xlsx"
-        ),
+        data=deposits_excel_bytes,
+        file_name=f"{employer_file_name} דוח הפקדות.xlsx",
         mime=(
             "application/vnd.openxmlformats-officedocument."
             "spreadsheetml.sheet"
@@ -596,16 +765,22 @@ with b3:
             "//*[local-name()='CHODESH-MASKORET']"
         )
 
-        report_month = ""
+        # לדוגמה: 2026-07-01 -> 072026
+        # בקובץ מאוחד: 102026-112026
+        report_months = sorted({
+            (node.text or "").strip()[:7]
+            for node in month_nodes
+            if len((node.text or "").strip()) >= 7
+        })
 
-        if month_nodes:
-            month_text = (month_nodes[0].text or "").strip()
-
-            # לדוגמה: 2026-07-01 -> 072026
-            if len(month_text) >= 7:
-                year = month_text[0:4]
-                month = month_text[5:7]
-                report_month = f"{month}{year}"
+        report_month = "-".join(
+            f"{value[5:7]}{value[0:4]}"
+            for value in (
+                [report_months[0], report_months[-1]]
+                if len(report_months) > 1
+                else report_months
+            )
+        )
 
         # ניקוי תווים שאסור שיהיו בשם קובץ ב-Windows
         for char in ['\\', '/', ':', '*', '?', '"', '<', '>', '|']:

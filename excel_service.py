@@ -11,6 +11,7 @@ def build_excel(
     change_rows: list[dict],
     final_errors: list[dict],
     fund_rows: list[dict] | None = None,
+    include_audit_sheets: bool = True,
 ) -> bytes:
     """
     יוצר קובץ Excel מעוצב הכולל:
@@ -389,77 +390,80 @@ def build_excel(
             },
         )
 
-        # -----------------------------
-        # גיליון תיקונים
-        # -----------------------------
-        changes_df = pd.DataFrame(change_rows)
+        # גיליונות תיקונים ושגיאות XSD – רק כשמבקשים
+        # (בדוח ההפקדות ללקוח הם לא נכללים)
+        if include_audit_sheets:
+            # -----------------------------
+            # גיליון תיקונים
+            # -----------------------------
+            changes_df = pd.DataFrame(change_rows)
 
-        write_sheet(
-            changes_df,
-            "תיקונים שבוצעו",
-            center_columns=[
-                "severity",
-                "rule",
-            ],
-            preferred_widths={
-                "severity": 14,
-                "rule": 25,
-                "location": 28,
-                "before": 30,
-                "after": 30,
-                "explanation": 55,
-            },
-        )
-
-        # צבע ירוק לתיקונים שבוצעו
-        if not changes_df.empty:
-            changes_sheet = writer.sheets["תיקונים שבוצעו"]
-            changes_sheet.conditional_format(
-                2,
-                0,
-                len(changes_df) + 1,
-                len(changes_df.columns) - 1,
-                {
-                    "type": "text",
-                    "criteria": "containing",
-                    "value": "fixed",
-                    "format": fixed_format,
+            write_sheet(
+                changes_df,
+                "תיקונים שבוצעו",
+                center_columns=[
+                    "severity",
+                    "rule",
+                ],
+                preferred_widths={
+                    "severity": 14,
+                    "rule": 25,
+                    "location": 28,
+                    "before": 30,
+                    "after": 30,
+                    "explanation": 55,
                 },
             )
 
-        # -----------------------------
-        # גיליון שגיאות XSD
-        # -----------------------------
-        errors_df = pd.DataFrame(final_errors)
+            # צבע ירוק לתיקונים שבוצעו
+            if not changes_df.empty:
+                changes_sheet = writer.sheets["תיקונים שבוצעו"]
+                changes_sheet.conditional_format(
+                    2,
+                    0,
+                    len(changes_df) + 1,
+                    len(changes_df.columns) - 1,
+                    {
+                        "type": "text",
+                        "criteria": "containing",
+                        "value": "fixed",
+                        "format": fixed_format,
+                    },
+                )
 
-        write_sheet(
-            errors_df,
-            "שגיאות XSD",
-            center_columns=[
-                "שורה",
-                "עמודה",
-                "סוג",
-            ],
-            preferred_widths={
-                "שורה": 12,
-                "עמודה": 12,
-                "סוג": 25,
-                "הודעה": 70,
-            },
-        )
+            # -----------------------------
+            # גיליון שגיאות XSD
+            # -----------------------------
+            errors_df = pd.DataFrame(final_errors)
 
-        if not errors_df.empty:
-            errors_sheet = writer.sheets["שגיאות XSD"]
-            errors_sheet.conditional_format(
-                2,
-                0,
-                len(errors_df) + 1,
-                len(errors_df.columns) - 1,
-                {
-                    "type": "no_blanks",
-                    "format": error_format,
+            write_sheet(
+                errors_df,
+                "שגיאות XSD",
+                center_columns=[
+                    "שורה",
+                    "עמודה",
+                    "סוג",
+                ],
+                preferred_widths={
+                    "שורה": 12,
+                    "עמודה": 12,
+                    "סוג": 25,
+                    "הודעה": 70,
                 },
             )
+
+            if not errors_df.empty:
+                errors_sheet = writer.sheets["שגיאות XSD"]
+                errors_sheet.conditional_format(
+                    2,
+                    0,
+                    len(errors_df) + 1,
+                    len(errors_df.columns) - 1,
+                    {
+                        "type": "no_blanks",
+                        "format": error_format,
+                    },
+                )
 
     output.seek(0)
     return output.getvalue()
