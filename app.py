@@ -22,6 +22,7 @@ from xml_service import (
 import re
 
 from merge_service import describe_file, merge_files
+import portal_hook
 
 
 def is_valid_dat_filename(filename: str) -> bool:
@@ -176,11 +177,12 @@ ACCOUNTS_PATH = BASE_DIR / "accounts.xlsx"
 # הגדרות Streamlit
 # ============================================================
 
-st.set_page_config(
-    page_title="LYN XML Fix",
-    page_icon="✅",
-    layout="wide",
-)
+if not portal_hook.embedded():
+    st.set_page_config(
+        page_title="LYN XML Fix",
+        page_icon="✅",
+        layout="wide",
+    )
 
 st.markdown(
     """
@@ -729,7 +731,20 @@ with b1:
         mime="application/xml",
         use_container_width=True,
         type="primary",
+        on_click=portal_hook.on_fixed_download,
+        args=({
+            "source_name": source_name,
+            "source_bytes": source_bytes,
+            "fixed_name": correct_dat_filename,
+            "fixed_bytes": fixed_xml,
+            "employer_ids": employer_ids,
+            "employer_names": employer_names,
+            "salary_months": raw_months,
+            "merged": is_merged,
+        },),
     )
+    if portal_hook.embedded():
+        st.caption("בלחיצה על ההורדה הקובץ נשמר גם בפורטל תחת המעסיק.")
 
 
 with b2:
