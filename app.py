@@ -221,42 +221,30 @@ st.caption(
 # Sidebar
 # ============================================================
 
-with st.sidebar:
+MODES = ["תיקון קובץ", "איחוד קבצים של אותו מעסיק"]
+EMPLOYER_OPTIONS = ["ללא שינוי", "ח.פ – קוד 1", "עוסק מורשה – קוד 5"]
 
-    st.header("מצב עבודה")
+if portal_hook.embedded():
+    # בתוך הפורטל הסרגל הצדדי שייך לתפריט הפורטל, ולכן הבחירות מופיעות בראש העמוד
+    work_mode = st.radio("מצב עבודה", MODES, horizontal=True)
+    col_type, col_bank = st.columns(2)
+    with col_type:
+        employer_option = st.selectbox("סוג מעסיק", EMPLOYER_OPTIONS)
+    with col_bank:
+        st.write("")
+        repair_banks = st.checkbox("לתקן שדות בנק שערכם 0", value=True)
+else:
+    with st.sidebar:
+        st.header("מצב עבודה")
+        work_mode = st.radio("בחר מצב", MODES, label_visibility="collapsed")
+        st.header("הגדרות")
+        employer_option = st.selectbox("סוג מעסיק", EMPLOYER_OPTIONS)
+        repair_banks = st.checkbox("לתקן שדות בנק שערכם 0", value=True)
 
-    work_mode = st.radio(
-        "בחר מצב",
-        [
-            "תיקון קובץ",
-            "איחוד קבצים של אותו מעסיק",
-        ],
-        label_visibility="collapsed",
-    )
-
-    st.header("הגדרות")
-
-    employer_option = st.selectbox(
-        "סוג מעסיק",
-        [
-            "ללא שינוי",
-            "ח.פ – קוד 1",
-            "עוסק מורשה – קוד 5",
-        ],
-    )
-
-    employer_type = {
-        "ח.פ – קוד 1": "1",
-        "עוסק מורשה – קוד 5": "5",
-    }.get(employer_option)
-
-  
-
-
-    repair_banks = st.checkbox(
-        "לתקן שדות בנק שערכם 0",
-        value=True,
-    )
+employer_type = {
+    "ח.פ – קוד 1": "1",
+    "עוסק מורשה – קוד 5": "5",
+}.get(employer_option)
 
 
 # ============================================================
