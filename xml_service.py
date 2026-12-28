@@ -799,7 +799,7 @@ def validate_and_repair(
     # פרטי קשר קבועים / תיקון פרטי קשר בכל הקובץ
     # =========================================================
 
-    DEFAULT_EMAIL = "niv@ssade.co.il"
+    DEFAULT_EMAIL = "hodaya@ssade.co.il"
     DEFAULT_MOBILE = "0500000000"
     DEFAULT_LANDLINE = "048220228"
     DEFAULT_CITY = "חיפה"
@@ -921,7 +921,7 @@ def validate_and_repair(
     # ---------------------------------------------------------
     # 4. השלמת פרטי עובדים
     # עיר ריקה -> חיפה
-    # מייל -> niv@ssade.co.il
+    # מייל -> hodaya@ssade.co.il
     # סלולרי לא תקין/ריק -> 0500000000
     # ---------------------------------------------------------
     for employee_idx, employee in enumerate(
