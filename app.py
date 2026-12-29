@@ -481,6 +481,101 @@ except Exception as exc:
 
 
 # ============================================================
+# אסמכתאות העברה -> פרטי תשלום בקובץ
+# ============================================================
+
+import receipt_service as rs
+
+
+@st.cache_data(show_spinner="קורא אסמכתא...")
+def cached_receipt(content: bytes) -> dict:
+    return rs.parse_receipt(content)
+
+
+def _month_label(value: str) -> str:
+    return f"{value[5:7]}/{value[:4]}"
+
+
+st.markdown("#### אסמכתאות העברה (לא חובה)")
+st.caption(
+    "מעלים את האסמכתא מהבנק (PDF) והפרטים נכנסים לקובץ: אסמכתא, תאריך ערך "
+    "וחשבון הבנק של המעסיק. החודשים שהאסמכתא משלמת מזוהים לפי הסכום. "
+    "אם האסמכתא משלמת רק חלק מהחודשים, הם עוברים להעברה נפרדת בקובץ."
+)
+receipt_files = st.file_uploader(
+    "אסמכתאות העברה בנקאית (PDF)",
+    type=["pdf"],
+    accept_multiple_files=True,
+    key="receipt_files",
+)
+receipt_rows = []
+receipt_uploads = []
+for r_index, r_file in enumerate(receipt_files or []):
+    content = r_file.getvalue()
+    parsed = cached_receipt(content)
+    key = f"rcpt_{r_index}_{hash(content)}"
+    with st.expander(f"אסמכתא: {r_file.name}", expanded=True):
+        if parsed.get("error"):
+            st.warning("לא הצלחתי לקרוא את הקובץ. אפשר למלא את הפרטים ידנית.")
+        elif not parsed.get("reference") or not parsed.get("amount"):
+            st.info("חלק מהפרטים לא זוהו באסמכתא. יש להשלים ידנית.")
+        c1, c2, c3 = st.columns(3)
+        details = {
+            "reference": c1.text_input("מספר אסמכתא", parsed.get("reference", ""), key=key + "ref"),
+            "date": c2.text_input("תאריך ערך (YYYY-MM-DD)", parsed.get("date", ""), key=key + "date"),
+            "amount": c3.text_input("סכום", parsed.get("amount", ""), key=key + "amount"),
+        }
+        c4, c5, c6 = st.columns(3)
+        details["bank"] = c4.text_input("בנק מעסיק (קוד)", parsed.get("bank", ""), key=key + "bank")
+        details["branch"] = c5.text_input("סניף מעסיק", parsed.get("branch", ""), key=key + "branch")
+        details["account"] = c6.text_input("חשבון מעסיק", parsed.get("account", ""), key=key + "account")
+
+        transfer_list = rs.transfers(fixed_tree)
+        if not transfer_list:
+            st.error("לא נמצאו בקובץ פרטי העברת כספים.")
+            continue
+        infos = [rs.describe(t) for t in transfer_list]
+        suggested = rs.suggest_transfer(fixed_tree, {**parsed, "amount": details["amount"]})
+        t_index = st.selectbox(
+            "העברה בקובץ",
+            list(range(len(infos))),
+            index=min(suggested, len(infos) - 1),
+            format_func=lambda i: (
+                f"קופה {infos[i]['fund'][:9]} · חשבון קולט {infos[i]['payee']} · "
+                + ", ".join(_month_label(m) for m in infos[i]["months"])
+            ),
+            key=key + "transfer",
+        )
+        amounts = infos[t_index]["months"]
+        try:
+            default_months = rs.suggest_months(amounts, rs._amount(details["amount"]) if details["amount"] else "")
+        except Exception:
+            default_months = []
+        chosen = st.multiselect(
+            "חודשי שכר שהאסמכתא משלמת",
+            list(amounts),
+            default=default_months,
+            format_func=lambda m: f"{_month_label(m)} ({amounts[m]:,.2f} ₪)",
+            key=key + f"months{t_index}",
+        )
+        if not chosen:
+            st.warning("לא נמצאו חודשים שסכומם שווה לסכום האסמכתא. יש לבחור חודשים ידנית.")
+            continue
+        chosen_total = sum(amounts[m] for m in chosen)
+        if details["amount"] and rs._amount(details["amount"]) and abs(chosen_total - rs.Decimal(rs._amount(details["amount"]))) > rs.Decimal("0.01"):
+            st.warning(f"סכום החודשים שנבחרו ({chosen_total:,.2f} ₪) שונה מסכום האסמכתא ({details['amount']} ₪).")
+        rows = rs.apply_receipt(fixed_tree, t_index, chosen, details)
+        receipt_rows.extend({"אסמכתא": r_file.name, **row} for row in rows)
+        receipt_uploads.append({"name": r_file.name, "bytes": content, "months": sorted(chosen),
+                                "reference": details["reference"], "amount": details["amount"]})
+
+if receipt_rows:
+    st.success("פרטי האסמכתא נכנסו לקובץ. הקובץ להורדה כבר כולל אותם.")
+    st.dataframe(receipt_rows, hide_index=True, use_container_width=True)
+    final_errors = validate_xsd(fixed_tree, schema)
+
+
+# ============================================================
 # נתוני עובדים והפרשות
 # ============================================================
 
@@ -729,6 +824,7 @@ with b1:
             "employer_names": employer_names,
             "salary_months": raw_months,
             "merged": is_merged,
+            "receipts": receipt_uploads,
         },),
     )
     if portal_hook.embedded():
