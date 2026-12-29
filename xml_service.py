@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from io import BytesIO
 from pathlib import Path
 
@@ -799,7 +799,7 @@ def validate_and_repair(
     # פרטי קשר קבועים / תיקון פרטי קשר בכל הקובץ
     # =========================================================
 
-    DEFAULT_EMAIL = "hodaya@ssade.co.il"
+    DEFAULT_EMAIL = "niv@ssade.co.il"
     DEFAULT_MOBILE = "0500000000"
     DEFAULT_LANDLINE = "048220228"
     DEFAULT_CITY = "חיפה"
@@ -921,7 +921,7 @@ def validate_and_repair(
     # ---------------------------------------------------------
     # 4. השלמת פרטי עובדים
     # עיר ריקה -> חיפה
-    # מייל -> hodaya@ssade.co.il
+    # מייל -> niv@ssade.co.il
     # סלולרי לא תקין/ריק -> 0500000000
     # ---------------------------------------------------------
     for employee_idx, employee in enumerate(
@@ -1041,7 +1041,133 @@ def validate_and_repair(
                 )
             )
 
+    # תקנה 19: שכר נמוך מ-4,000 ₪ שבו הפרשה אחת חורגת מהטווח
+    changes.extend(fix_regulation_19(root))
+
     return tree, changes
+
+
+# ============================================================
+# תקנה 19 – איזון שיעורי הפרשה בשכר נמוך
+# ============================================================
+
+REG19_SALARY_LIMIT = Decimal("4000")
+
+# קוד הפרשה -> (שיעור מינימלי, שיעור מקסימלי) באחוזים
+REG19_RANGES = {
+    "1": (Decimal("6"), Decimal("8.33")),   # פיצויים
+    "3": (Decimal("6.5"), Decimal("7.5")),  # תגמולי מעסיק
+    "2": (Decimal("6"), Decimal("7")),      # תגמולי עובד
+}
+
+# לאן מעבירים את העודף: קודם בין רכיבי המעסיק (פיצויים <-> מעסיק)
+REG19_RECEIVERS = {
+    "1": ["3", "2"],
+    "3": ["1", "2"],
+    "2": ["3", "1"],
+}
+
+
+def fix_regulation_19(root) -> list[Change]:
+    """
+    בשכר מדווח מתחת ל-4,000 ₪: אם הפרשה אחת (פיצויים / מעסיק / עובד)
+    גבוהה מהטווח המותר, מעבירים את העודף להפרשה אחרת באותו חודש
+    ובאותה קופה, כך שכולן יהיו בטווח והסכום הכולל לא ישתנה.
+
+    דוגמה: שכר 1,000, פיצויים 84 (8.4%) ומעסיק 64 (6.4%)
+    -> פיצויים 83 (8.3%) ומעסיק 65 (6.5%).
+    """
+    cent = Decimal("0.01")
+    changes: list[Change] = []
+
+    for record in _find_all(root, "ChodeshMaskoretVestatusOved"):
+        try:
+            salary = Decimal(_text(_find_direct(record, "SACHAR-MEDUVACH")))
+        except InvalidOperation:
+            continue
+        if not (Decimal("0") < salary < REG19_SALARY_LIMIT):
+            continue
+
+        by_type: dict[str, list] = {}
+        for pizul in record:
+            if _local_name(pizul) != "PizulHafrashotOvedBeKupa":
+                continue
+            code = _text(_find_direct(pizul, "SUG-HAFRASHA"))
+            if code in REG19_RANGES:
+                by_type.setdefault(code, []).append(pizul)
+
+        # רק כשכל רכיב מופיע פעם אחת – אחרת לא ברור מה להעביר
+        if any(len(items) > 1 for items in by_type.values()):
+            continue
+        items = {code: nodes[0] for code, nodes in by_type.items()}
+
+        amounts: dict[str, Decimal] = {}
+        for code, pizul in items.items():
+            try:
+                amounts[code] = Decimal(_text(_find_direct(pizul, "SCHUM-HAFRASHA")))
+            except InvalidOperation:
+                break
+        if len(amounts) != len(items) or len(amounts) < 2:
+            continue
+
+        def low(code):
+            return (salary * REG19_RANGES[code][0] / 100).quantize(cent, rounding=ROUND_CEILING)
+
+        def high(code):
+            return (salary * REG19_RANGES[code][1] / 100).quantize(cent, rounding=ROUND_FLOOR)
+
+        original = dict(amounts)
+
+        for donor in list(amounts):
+            excess = amounts[donor] - high(donor)
+            if excess <= 0:
+                continue
+
+            receivers = [r for r in REG19_RECEIVERS[donor] if r in amounts]
+            # קודם רכיב שנמצא מתחת לטווח, אחר כך רכיב שיש בו מקום
+            receivers.sort(key=lambda r: amounts[r] >= low(r))
+
+            for receiver in receivers:
+                deficit = max(low(receiver) - amounts[receiver], Decimal("0"))
+                move = min(
+                    max(excess, deficit),
+                    amounts[donor] - low(donor),
+                    high(receiver) - amounts[receiver],
+                )
+                if move >= excess:
+                    amounts[donor] -= move
+                    amounts[receiver] += move
+                    break
+
+        moved = [code for code in amounts if amounts[code] != original[code]]
+        if not moved:
+            continue
+
+        person = record.getparent()
+        name = f"{_text(_find_direct(person, 'SHEM-PRATI'))} {_text(_find_direct(person, 'SHEM-MISHPACHA'))}".strip()
+        month = _text(_find_direct(record, "CHODESH-MASKORET"))[:7]
+
+        for code in moved:
+            pizul = items[code]
+            rate = (amounts[code] / salary * 100).quantize(cent, rounding=ROUND_HALF_UP)
+            _find_direct(pizul, "SCHUM-HAFRASHA").text = str(amounts[code].quantize(cent))
+            rate_node = _find_direct(pizul, "SHIUR-HAFRASHA")
+            if rate_node is not None:
+                rate_node.text = str(rate)
+
+            changes.append(
+                Change(
+                    "fixed",
+                    "regulation_19",
+                    f"{name} | {month} | {CONTRIBUTION_LABELS.get(code, code)}",
+                    str(original[code].quantize(cent)),
+                    f"{amounts[code].quantize(cent)} ({rate}%)",
+                    "תקנה 19: שכר מתחת ל-4,000 ₪ והפרשה אחת חרגה מהטווח – "
+                    "הסכום הועבר בין ההפרשות, הסכום הכולל לא השתנה.",
+                )
+            )
+
+    return changes
 
 
 def extract_contributions(tree) -> list[dict]:
