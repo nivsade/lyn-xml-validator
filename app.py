@@ -498,27 +498,39 @@ def _month_label(value: str) -> str:
 
 st.markdown("#### אסמכתאות העברה (לא חובה)")
 st.caption(
-    "מעלים את האסמכתא מהבנק (PDF) והפרטים נכנסים לקובץ: אסמכתא, תאריך ערך "
-    "וחשבון הבנק של המעסיק. החודשים שהאסמכתא משלמת מזוהים לפי הסכום. "
+    "מעלים את האסמכתא מהבנק (PDF, גם סרוקה, או תמונה) והפרטים נכנסים לקובץ: אסמכתא, "
+    "תאריך ערך וחשבון הבנק של המעסיק. הקופה והחודשים מזוהים לפי הסכום. "
+    "העברה אחרי 18:30 נרשמת ליום העסקים הבא. "
     "אם האסמכתא משלמת רק חלק מהחודשים, הם עוברים להעברה נפרדת בקובץ."
 )
 receipt_files = st.file_uploader(
-    "אסמכתאות העברה בנקאית (PDF)",
-    type=["pdf"],
+    "אסמכתאות העברה בנקאית (PDF או תמונה)",
+    type=["pdf", "png", "jpg", "jpeg"],
     accept_multiple_files=True,
     key="receipt_files",
 )
 receipt_rows = []
 receipt_uploads = []
+parsed_all = [cached_receipt(f.getvalue()) for f in receipt_files or []]
 for r_index, r_file in enumerate(receipt_files or []):
     content = r_file.getvalue()
-    parsed = cached_receipt(content)
+    parsed = dict(parsed_all[r_index])
+    if not parsed.get("bank") and parsed.get("account"):
+        # same paying account on another receipt -> same bank
+        parsed["bank"] = next((p.get("bank") for p in parsed_all if p.get("bank")
+                               and p.get("account") == parsed["account"] and p.get("branch") == parsed.get("branch")), "")
+    if not parsed.get("error"):
+        parsed["amount"] = rs.pick_amount(fixed_tree, parsed)
     key = f"rcpt_{r_index}_{hash(content)}"
     with st.expander(f"אסמכתא: {r_file.name}", expanded=True):
         if parsed.get("error"):
             st.warning("לא הצלחתי לקרוא את הקובץ. אפשר למלא את הפרטים ידנית.")
         elif not parsed.get("reference") or not parsed.get("amount"):
             st.info("חלק מהפרטים לא זוהו באסמכתא. יש להשלים ידנית.")
+        if parsed.get("ocr") and not parsed.get("error"):
+            st.caption("האסמכתא סרוקה והפרטים נקראו מהתמונה. כדאי לעבור עליהם לפני ההורדה.")
+        if parsed.get("date_note"):
+            st.info(parsed["date_note"])
         c1, c2, c3 = st.columns(3)
         details = {
             "reference": c1.text_input("מספר אסמכתא", parsed.get("reference", ""), key=key + "ref"),
