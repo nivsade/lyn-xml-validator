@@ -425,6 +425,11 @@ def apply_receipt(tree, index: int, months: list[str], details: dict) -> list[di
         'MISPAR-SNIF-MAASIK': re.sub(r'\D', '', details.get('branch', '')).zfill(3) if details.get('branch') else '',
         'MISPAR-CHESHBON-MAASIK': re.sub(r'\D', '', details.get('account', '')).zfill(20) if details.get('account') else '',
     }
+    # The receipt amount is what was transferred for these months (fallback: their total in the file).
+    paid = _amount(str(details.get('amount') or '')) or str(
+        sum((month_amounts(target)[m] for m in months), Decimal('0')).quantize(Decimal('0.01')))
+    values['SCHUM-HAFKADA-KOLEL'] = paid
+    values['SACH-HAFKADA-KUPA-H-P'] = paid
     label = ', '.join(f'{m[5:7]}/{m[:4]}' for m in sorted(months))
     rows = []
     for name, value in values.items():
