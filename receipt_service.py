@@ -1,8 +1,10 @@
 """Bank transfer receipts (אסמכתאות) -> payment details in the XML file.
 
-parse_receipt() reads a bank PDF and returns what it could find. Some banks
-write Hebrew in visual order (reversed), so the text is read both as is and
-reversed. Anything not found stays empty, and the user fills it in on screen.
+parse_receipt() reads a bank receipt and returns what it could find. A PDF with
+text is read directly (some banks write Hebrew in visual order, so it is read both
+ways); a scanned PDF or a picture goes through OCR (tesseract). Anything not found
+stays empty, and the user fills it in on screen. A transfer made after 18:30 gets
+the next business day as its value date.
 
 apply_receipt() writes the details into one money transfer (PirteiHaavaratKsafim).
 When the receipt covers only some of the transfer's salary months, those months
@@ -89,6 +91,17 @@ def parse_text(raw: str) -> dict:
         or re.search(r'סכום[^\n\d]{0,20}([\d,]+\.\d{2})', text)
     if m:
         found['amount'] = _amount(m.group(1))
+    if not found['date']:
+        m = re.search(r'תאריך ביצוע\s*:?\s*' + _DATE, text)
+        if m:
+            found['date'] = _date(m.group(1))
+    if not found['amount']:
+        m = re.search(r'לתשלום[^\n\d]{0,12}([\d,]+\.\d{2})', text)
+        if m:
+            found['amount'] = _amount(m.group(1))
+    m = re.search(r'לחיוב\s*:?\s*(\d{2,3})-(\d{3,9})/?(\d{0,3})', text)
+    if m:
+        found['branch'], found['account'] = m.group(1).zfill(3), m.group(2) + m.group(3)
     m = re.search(r'מהות(?: ה)?העברה\s*:?\s*(.+)', text)
     if m:
         found['purpose'] = m.group(1).strip()
@@ -123,11 +136,173 @@ def parse_text(raw: str) -> dict:
     return found
 
 
-def parse_receipt(pdf_bytes: bytes) -> dict:
+def value_date(day: str, time: str = '') -> tuple[str, str]:
+    """A transfer made after 18:30 counts from the next business day (Sun-Thu)."""
+    if not day or not time:
+        return day, ''
+    h, m = (int(x) for x in time.split(':'))
+    if (h, m) < (18, 30):
+        return day, ''
+    d = date.fromisoformat(day)
+    from datetime import timedelta
+    d += timedelta(days=1)
+    while d.weekday() in (4, 5):  # Friday, Saturday
+        d += timedelta(days=1)
+    return d.isoformat(), f'ההעברה בוצעה ב-{time}, אחרי 18:30, ולכן תאריך הערך הוא יום העסקים הבא.'
+
+
+def _time(text: str) -> str:
+    m = re.search(r'(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])', text)
+    return f'{int(m.group(1)):02d}:{m.group(2)}' if m else ''
+
+
+def _finish(found: dict) -> dict:
+    found.setdefault('amount_options', [found['amount']] if found.get('amount') else [])
+    found['time'] = found.get('time') or _time(found.get('text', ''))
+    found['date'], found['date_note'] = value_date(found.get('date', ''), found['time'])
+    return found
+
+
+# ---------------------------------------------------------------- scanned receipts (OCR)
+
+def _images(content: bytes) -> list:
+    from PIL import Image
+    if not content.startswith(b'%PDF-'):
+        return [Image.open(io.BytesIO(content))]
+    images = []
     try:
-        return parse_text(receipt_text(pdf_bytes))
-    except Exception as exc:  # unreadable or scanned PDF: fill in by hand
+        from pypdf import PdfReader
+        for page in PdfReader(io.BytesIO(content)).pages:
+            for img in page.images:
+                images.append(Image.open(io.BytesIO(img.data)))
+    except Exception:
+        pass
+    if not images:  # simple scans: the page is one JPEG
+        start = content.find(b'\xff\xd8\xff')
+        end = content.find(b'\xff\xd9', start)
+        if start >= 0 and end > start:
+            images.append(Image.open(io.BytesIO(content[start:end + 2])))
+    return images
+
+
+def _ocr_lines(img, lang: str, psm: int = 6) -> list[tuple[int, str]]:
+    import csv
+    import subprocess
+    buf = io.BytesIO()
+    img.save(buf, 'PNG')
+    out = subprocess.run(['tesseract', 'stdin', 'stdout', '-l', lang, '--psm', str(psm), 'tsv'],
+                         input=buf.getvalue(), capture_output=True, timeout=60).stdout.decode('utf-8', 'ignore')
+    lines = {}
+    for r in csv.DictReader(io.StringIO(out), delimiter='\t', quoting=csv.QUOTE_NONE):
+        if r.get('level') == '5' and (r.get('text') or '').strip():
+            k = (r['block_num'], r['par_num'], r['line_num'])
+            line = lines.setdefault(k, {'y': int(r['top']) + int(r['height']) // 2, 'w': []})
+            line['w'].append((int(r['left']), r['text']))
+    return [(v['y'], ' '.join(w for _, w in sorted(v['w']))) for v in lines.values()]
+
+
+# label words (right column) -> field
+_ROWS = [('reference', ('אסמכתא',)), ('debit', ('לחיוב',)), ('date', ('ביצוע',)), ('date', ('ערך',)),
+         ('amount', ('סכום',)), ('payee_account', ('חשבון',))]
+_PATTERNS = {
+    'reference': r'(\d{3,9})',
+    'debit': r'(\d{2,3})-(\d{3,9})/?(\d{0,3})',
+    'date': r'(\d{1,2})[./](\d{1,2})[./](20\d\d)',
+    'amount': r'(\d{1,3}(?:,\d{3})*\.\d{2})',
+    'payee_account': r'(\d{2,3})-?(\d{4,9})',
+}
+
+
+def ocr_receipt(img) -> dict:
+    """Table receipts: Hebrew labels on the right, values on the left. Each value row is read
+    a few times in different ways and the most frequent reading wins."""
+    import collections
+    img = img.convert('L')
+    if img.width < 1400:
+        img = img.resize((img.width * 2, img.height * 2))
+    w, h = img.size
+    split, left = int(w * 0.80), int(w * 0.27)
+    labels = _ocr_lines(img.crop((split, 0, w, h // 2)), 'heb')
+    header = ' '.join(t for _, t in _ocr_lines(img.crop((0, 0, w, h // 8)), 'heb+eng'))
+    if not _bank_code(header):
+        header += ' ' + ' '.join(t for _, t in _ocr_lines(img.crop((w // 2, 0, w, h // 6)), 'heb', 11))
+    rows = {}
+    for y, text in labels:
+        words = text.split()
+        for field, need in _ROWS:
+            if field in rows:
+                continue
+            if field == 'payee_account' and (words != ['חשבון'] and 'לחיוב' not in words and len(words) > 1 or 'לחיוב' in words):
+                continue
+            if all(n in words for n in need):
+                rows[field] = y
+    votes = collections.defaultdict(collections.Counter)
+    for field, y in rows.items():
+        for pad, scale, thr in ((28, 2, None), (34, 2, 160), (24, 3, None), (30, 1, None), (40, 2, 190)):
+            crop = img.crop((left, max(0, y - pad), split, y + pad))
+            crop = crop.resize((crop.width * scale, crop.height * scale))
+            if thr:
+                crop = crop.point(lambda p, t=thr: 255 if p > t else 0)
+            for _, text in _ocr_lines(crop, 'eng', 7):
+                text = text.replace('O', '0').replace('o', '0').replace(' ', '')
+                m = re.search(_PATTERNS[field], text)
+                if m:
+                    votes[field][m.groups()] += 1
+    best = lambda f: votes[f].most_common(1)[0][0] if votes[f] else None
+    found = {'bank': _bank_code(header), 'branch': '', 'account': '', 'date': '', 'amount': '', 'reference': '',
+             'payee_bank': '', 'payee_account': '', 'purpose': '', 'text': header, 'ocr': True}
+    if best('reference'):
+        found['reference'] = best('reference')[0]
+    if best('debit'):
+        b, a, c = best('debit')
+        found['branch'], found['account'] = b.zfill(3), a + c
+    if best('date'):
+        d, m, y = best('date')
+        try:
+            found['date'] = date(int(y), int(m), int(d)).isoformat()
+        except ValueError:
+            pass
+    if best('payee_account'):
+        found['payee_account'] = best('payee_account')[1]
+    found['amount_options'] = [_amount(g[0]) for g, _ in votes['amount'].most_common()]
+    found['amount'] = found['amount_options'][0] if found['amount_options'] else ''
+    found['time'] = _time(header)
+    return found
+
+
+def parse_receipt(content: bytes) -> dict:
+    """PDF with text -> read the text. Scanned PDF or picture -> OCR. Nothing found -> fill in by hand."""
+    try:
+        if content.startswith(b'%PDF-'):
+            try:
+                text = receipt_text(content)
+            except Exception:
+                text = ''
+            if len(re.findall(r'\d', text)) > 10:
+                return _finish(parse_text(text))
+        import shutil
+        if not shutil.which('tesseract'):
+            return {'error': 'האסמכתא סרוקה (תמונה) ואין במערכת קורא תמונות. יש למלא את הפרטים ידנית.'}
+        images = _images(content)
+        if not images:
+            return {'error': 'לא נמצא טקסט או תמונה בקובץ.'}
+        found = ocr_receipt(images[0])
+        if not (found['amount'] or found['reference']):
+            raw = '\n'.join(t for _, t in _ocr_lines(images[0].convert('L'), 'heb+eng'))
+            found = {**parse_text(raw), 'ocr': True}
+        return _finish(found)
+    except Exception as exc:
         return {'error': str(exc)}
+
+
+def pick_amount(tree, receipt: dict) -> str:
+    """Of the amounts read from the receipt, the one that matches the file."""
+    options = [a for a in receipt.get('amount_options') or [] if a] or ([receipt['amount']] if receipt.get('amount') else [])
+    for a in options:
+        for t in transfers(tree):
+            if suggest_months(month_amounts(t), a):
+                return a
+    return options[0] if options else ''
 
 
 # ---------------------------------------------------------------- XML side
