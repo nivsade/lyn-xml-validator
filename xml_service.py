@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from io import BytesIO
 from pathlib import Path
@@ -1401,13 +1402,32 @@ def check_payment_readiness(tree) -> list[dict]:
                 issue("אזהרה", "עודף תשלום" if diff > 0 else "חוסר תשלום",
                       f"הועבר {total} ₪, סכום ההפרשות {contributions} ₪ (הפרש {diff} ₪)")
 
+        # לפי דוח המענים 11/2026 (שגיאה 43 – "תשלום לא אותר בחשבון יצרן"):
+        # תאריך ערך חסר / 1900 – 73% נכשלו; תאריך ערך ישן מ-45 יום – 55%;
+        # עד 14 יום – 2%. אסמכתא "1"/"000" – 6.7% מול 2.8% עם אסמכתא אמיתית.
         reference = _text(_find_direct(block, "MISPAR-ASMACHTA-LEAHAVARAT-KSAFIM"))
         if reference.strip("0") in ("", "1") or reference in PLACEHOLDER_REFERENCES:
-            issue("שגיאה", "אסמכתא חסרה",
-                  f"מספר אסמכתא '{reference or 'ריק'}' – היצרן לא יאתר את התשלום. יש לצרף אסמכתא.")
+            issue("אזהרה", "אסמכתא חסרה",
+                  f"מספר אסמכתא '{reference or 'ריק'}' – פי 2.4 יותר תשלומים לא מאותרים. מומלץ לצרף אסמכתא.")
 
-        if not _text(_find_direct(block, "TAARICH-ERECH-HAFKADA-LEKUPA")):
-            issue("שגיאה", "תאריך ערך חסר", "TAARICH-ERECH-HAFKADA-LEKUPA ריק.")
+        value_date_text = _text(_find_direct(block, "TAARICH-ERECH-HAFKADA-LEKUPA"))
+        try:
+            value_date = date.fromisoformat(value_date_text[:10])
+        except ValueError:
+            value_date = None
+        if value_date is None or value_date.year < 2000:
+            issue("שגיאה", "תאריך ערך חסר",
+                  f"תאריך ערך '{value_date_text or 'ריק'}' – רוב התשלומים כאלה לא מאותרים אצל היצרן (שגיאה 43). "
+                  "יש לצרף אסמכתא או למלא את תאריך ההעברה בפועל.")
+        else:
+            age = (date.today() - value_date).days
+            if age > 45:
+                issue("שגיאה", "תאריך ערך ישן",
+                      f"הכסף הועבר ב-{value_date:%d/%m/%Y}, לפני {age} ימים. תשלום שמדווח יותר מ-45 יום "
+                      "אחרי ההעברה לרוב לא מאותר (שגיאה 43). כדאי לשלוח לקופה גם את האסמכתא.")
+            elif age > 14:
+                issue("אזהרה", "תאריך ערך לא עדכני",
+                      f"הכסף הועבר ב-{value_date:%d/%m/%Y}, לפני {age} ימים. כדאי לשדר בהקדם.")
 
         payee = _digits(_text(_find_direct(block, "MISPAR-CHESHBON-KOLET")))
         if not payee.strip("0"):
