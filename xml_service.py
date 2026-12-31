@@ -1110,11 +1110,22 @@ def fix_regulation_19(root) -> list[Change]:
         if len(amounts) != len(items) or len(amounts) < 2:
             continue
 
+        # בביטוח מנהלים חלק המעסיק = תגמולי מעסיק (3) + אובדן כושר עבודה (6)
+        aka = Decimal("0")
+        for pizul in record:
+            if _local_name(pizul) == "PizulHafrashotOvedBeKupa" and _text(_find_direct(pizul, "SUG-HAFRASHA")) == "6":
+                try:
+                    aka += Decimal(_text(_find_direct(pizul, "SCHUM-HAFRASHA")))
+                except InvalidOperation:
+                    pass
+
         def low(code):
-            return (salary * REG19_RANGES[code][0] / 100).quantize(cent, rounding=ROUND_CEILING)
+            value = (salary * REG19_RANGES[code][0] / 100).quantize(cent, rounding=ROUND_CEILING)
+            return value - aka if code == "3" else value
 
         def high(code):
-            return (salary * REG19_RANGES[code][1] / 100).quantize(cent, rounding=ROUND_FLOOR)
+            value = (salary * REG19_RANGES[code][1] / 100).quantize(cent, rounding=ROUND_FLOOR)
+            return value - aka if code == "3" else value
 
         original = dict(amounts)
 
@@ -1168,6 +1179,142 @@ def fix_regulation_19(root) -> list[Change]:
             )
 
     return changes
+
+
+# ============================================================
+# התראות: תקנה 19 / חוקת הפיצול / קרן השתלמות
+# ============================================================
+
+FUND_TYPE_LABELS = {
+    "1": "ביטוח מנהלים",
+    "2": "קרן פנסיה",
+    "3": "קופת גמל",
+    "4": "קרן השתלמות",
+}
+
+
+def check_contribution_rules(tree) -> list[dict]:
+    """
+    בדיקה בלבד (לא משנה את הקובץ). מעבר אחד על הקובץ – לא מאט את התיקון.
+
+    1. הסכום תואם לשיעור המדווח (SCHUM מול SACHAR × SHIUR) –
+       תופס מקרים שהאחוז תקין אבל הסכום לא.
+    2. פנסיה / ביטוח מנהלים / גמל, לפי האחוז בפועל (סכום ÷ שכר):
+       פיצויים 6%–8.33%, מעסיק 6.5%–7.5%, עובד 6%–7%.
+       בביטוח מנהלים: מעסיק = תגמולי מעסיק + אובדן כושר עבודה.
+    3. קרן השתלמות: מעסיק עד 7.5% ויחס עובד:מעסיק של 1:3 (2.5% / 7.5%).
+    """
+    cent = Decimal("0.01")
+    tolerance = Decimal("0.05")
+    alerts: list[dict] = []
+
+    def pct(amount, salary):
+        return f"{(amount / salary * 100).quantize(cent, rounding=ROUND_HALF_UP)}%"
+
+    for kupa in _find_all(tree.getroot(), "PirteiKupa"):
+        fund_type = _text(_find_direct(kupa, "SUG-KUPA"))
+        fund_name = _text(_find_direct(kupa, "SHEM-KUPA-ETZEL-MAASIK")) or FUND_TYPE_LABELS.get(fund_type, "")
+
+        for person in kupa:
+            if _local_name(person) != "PirteiOved":
+                continue
+            name = f"{_text(_find_direct(person, 'SHEM-PRATI'))} {_text(_find_direct(person, 'SHEM-MISHPACHA'))}".strip()
+            person_id = _text(_find_direct(person, "MISPAR-MEZAHE"))
+
+            for record in person:
+                if _local_name(record) != "ChodeshMaskoretVestatusOved":
+                    continue
+                try:
+                    salary = Decimal(_text(_find_direct(record, "SACHAR-MEDUVACH")))
+                except InvalidOperation:
+                    continue
+                if salary <= 0:
+                    continue
+                month = _text(_find_direct(record, "CHODESH-MASKORET"))
+                month = f"{month[5:7]}/{month[:4]}" if len(month) >= 7 else month
+
+                def alert(check, detail):
+                    alerts.append({
+                        "עובד": name,
+                        "ת.ז": person_id,
+                        "חודש שכר": month,
+                        "קופה": fund_name,
+                        "סוג קופה": FUND_TYPE_LABELS.get(fund_type, fund_type),
+                        "בדיקה": check,
+                        "פירוט": detail,
+                    })
+
+                amounts: dict[str, Decimal] = {}
+                for pizul in record:
+                    if _local_name(pizul) != "PizulHafrashotOvedBeKupa":
+                        continue
+                    code = _text(_find_direct(pizul, "SUG-HAFRASHA"))
+                    try:
+                        amount = Decimal(_text(_find_direct(pizul, "SCHUM-HAFRASHA")))
+                    except InvalidOperation:
+                        continue
+                    amounts[code] = amounts.get(code, Decimal("0")) + amount
+                    label = CONTRIBUTION_LABELS.get(code, code)
+
+                    # 1. סכום מול שיעור מדווח
+                    try:
+                        rate = Decimal(_text(_find_direct(pizul, "SHIUR-HAFRASHA")))
+                    except InvalidOperation:
+                        rate = None
+                    if rate:
+                        expected = (salary * rate / 100).quantize(cent, rounding=ROUND_HALF_UP)
+                        # השיעור מדווח בשתי ספרות, לכן מתירים את סטיית העיגול שלו
+                        allowed = max(tolerance, salary * Decimal("0.00005") + cent)
+                        if abs(amount - expected) > allowed:
+                            alert(
+                                "סכום לא תואם לשיעור",
+                                f"{label}: שיעור מדווח {rate}% → צפוי {expected} ₪, "
+                                f"בפועל {amount} ₪ ({pct(amount, salary)})",
+                            )
+
+                # 2. טווחים – פנסיה / ביטוח מנהלים / גמל
+                if fund_type in ("1", "2", "3"):
+                    employer = amounts.get("3")
+                    if employer is not None and fund_type == "1":
+                        employer += amounts.get("6", Decimal("0"))
+                    checks = [
+                        ("פיצויים", amounts.get("1"), REG19_RANGES["1"]),
+                        ("מעסיק" + (" (כולל אובדן כושר)" if fund_type == "1" and "6" in amounts else ""),
+                         employer, REG19_RANGES["3"]),
+                        ("עובד", amounts.get("2"), REG19_RANGES["2"]),
+                    ]
+                    for label, amount, (low, high) in checks:
+                        if amount is None:
+                            continue
+                        min_amount = (salary * low / 100).quantize(cent, rounding=ROUND_CEILING)
+                        max_amount = (salary * high / 100).quantize(cent, rounding=ROUND_FLOOR)
+                        if amount < min_amount - cent or amount > max_amount + cent:
+                            alert(
+                                "מחוץ לטווח תקנה 19 / חוקת הפיצול",
+                                f"{label}: {amount} ₪ = {pct(amount, salary)} "
+                                f"(מותר {low}%–{high}%, כלומר {min_amount}–{max_amount} ₪)",
+                            )
+
+                # 3. קרן השתלמות
+                if fund_type == "4":
+                    employee = amounts.get("2")
+                    employer = amounts.get("3")
+                    if employer is not None:
+                        max_employer = (salary * Decimal("7.5") / 100).quantize(cent, rounding=ROUND_FLOOR)
+                        if employer > max_employer + cent:
+                            alert(
+                                "קרן השתלמות – מעל 7.5%",
+                                f"מעסיק: {employer} ₪ = {pct(employer, salary)} (מקסימום {max_employer} ₪)",
+                            )
+                    if employer is not None and employee is not None and abs(employer - employee * 3) > tolerance:
+                        alert(
+                            "קרן השתלמות – יחס שונה מ-1:3",
+                            f"עובד {employee} ₪ ({pct(employee, salary)}) | "
+                            f"מעסיק {employer} ₪ ({pct(employer, salary)}) | "
+                            f"צפוי מעסיק {(employee * 3).quantize(cent)} ₪",
+                        )
+
+    return alerts
 
 
 def extract_contributions(tree) -> list[dict]:

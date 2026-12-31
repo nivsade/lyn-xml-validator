@@ -11,6 +11,7 @@ from account_lookup import load_accounts
 from excel_service import build_excel
 from xml_service import (
     build_employee_summary,
+    check_contribution_rules,
     extract_contributions,
     extract_fund_deposits,
     load_xsd,
@@ -604,6 +605,11 @@ change_rows = [
     for change in changes
 ]
 
+# התראות תקנה 19 / חוקת הפיצול / קרן השתלמות (בדיקה בלבד, על הקובץ המתוקן)
+rule_alerts = check_contribution_rules(
+    fixed_tree
+)
+
 
 # ============================================================
 # סיכום קופות והפקדות
@@ -741,6 +747,14 @@ else:
         "אך נשארו שגיאות XSD שלא ניתן "
         "לתקן ללא מידע נוסף. "
         "ניתן לראות אותן בלשונית השגיאות."
+    )
+
+if rule_alerts:
+
+    st.warning(
+        f"נמצאו {len(rule_alerts)} התראות הפרשה "
+        "(תקנה 19 / חוקת הפיצול / קרן השתלמות). "
+        "הפירוט בלשונית 'התראות הפרשות'."
     )
 
 
@@ -923,13 +937,14 @@ with b3:
 # לשוניות
 # ============================================================
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
     [
         "סיכום קופות והפקדות",
         "סיכום עובדים",
         "פירוט הפרשות",
         "תיקונים",
         "שגיאות XSD",
+        f"התראות הפרשות ({len(rule_alerts)})",
     ]
 )
 
@@ -1081,4 +1096,34 @@ with tab5:
 
         st.success(
             "אין שגיאות XSD בקובץ הסופי."
+        )
+
+
+# ============================================================
+# לשונית 6 - התראות הפרשות
+# ============================================================
+
+with tab6:
+
+    st.caption(
+        "בדיקה לפי הסכום בפועל (סכום ÷ שכר), לא רק לפי האחוז המדווח. "
+        "פיצויים 6%–8.33%, מעסיק 6.5%–7.5% (בביטוח מנהלים כולל אובדן כושר), "
+        "עובד 6%–7%. קרן השתלמות: מעסיק עד 7.5% ויחס 1:3. "
+        "שכר מתחת ל-4,000 ₪ עם חריגה אחת מתוקן אוטומטית (לשונית תיקונים)."
+    )
+
+    if rule_alerts:
+
+        st.dataframe(
+            pd.DataFrame(
+                rule_alerts
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    else:
+
+        st.success(
+            "כל ההפרשות תואמות לתקנה 19 / חוקת הפיצול."
         )
