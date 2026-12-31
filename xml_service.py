@@ -1088,6 +1088,11 @@ def fix_regulation_19(root) -> list[Change]:
         if not (Decimal("0") < salary < REG19_SALARY_LIMIT):
             continue
 
+        # חוקת הפיצול לא רלוונטית לביטוח מנהלים
+        kupa = record.getparent().getparent() if record.getparent() is not None else None
+        if kupa is not None and _text(_find_direct(kupa, "SUG-KUPA")) == "1":
+            continue
+
         by_type: dict[str, list] = {}
         for pizul in record:
             if _local_name(pizul) != "PizulHafrashotOvedBeKupa":
@@ -1110,22 +1115,11 @@ def fix_regulation_19(root) -> list[Change]:
         if len(amounts) != len(items) or len(amounts) < 2:
             continue
 
-        # בביטוח מנהלים חלק המעסיק = תגמולי מעסיק (3) + אובדן כושר עבודה (6)
-        aka = Decimal("0")
-        for pizul in record:
-            if _local_name(pizul) == "PizulHafrashotOvedBeKupa" and _text(_find_direct(pizul, "SUG-HAFRASHA")) == "6":
-                try:
-                    aka += Decimal(_text(_find_direct(pizul, "SCHUM-HAFRASHA")))
-                except InvalidOperation:
-                    pass
-
         def low(code):
-            value = (salary * REG19_RANGES[code][0] / 100).quantize(cent, rounding=ROUND_CEILING)
-            return value - aka if code == "3" else value
+            return (salary * REG19_RANGES[code][0] / 100).quantize(cent, rounding=ROUND_CEILING)
 
         def high(code):
-            value = (salary * REG19_RANGES[code][1] / 100).quantize(cent, rounding=ROUND_FLOOR)
-            return value - aka if code == "3" else value
+            return (salary * REG19_RANGES[code][1] / 100).quantize(cent, rounding=ROUND_FLOOR)
 
         original = dict(amounts)
 
@@ -1199,9 +1193,9 @@ def check_contribution_rules(tree) -> list[dict]:
 
     1. הסכום תואם לשיעור המדווח (SCHUM מול SACHAR × SHIUR) –
        תופס מקרים שהאחוז תקין אבל הסכום לא.
-    2. פנסיה / ביטוח מנהלים / גמל, לפי האחוז בפועל (סכום ÷ שכר):
+    2. פנסיה / גמל, לפי האחוז בפועל (סכום ÷ שכר):
        פיצויים 6%–8.33%, מעסיק 6.5%–7.5%, עובד 6%–7%.
-       בביטוח מנהלים: מעסיק = תגמולי מעסיק + אובדן כושר עבודה.
+       לא נבדק בביטוח מנהלים.
     3. קרן השתלמות: מעסיק עד 7.5% ויחס עובד:מעסיק של 1:3 (2.5% / 7.5%).
     """
     cent = Decimal("0.01")
@@ -1272,15 +1266,11 @@ def check_contribution_rules(tree) -> list[dict]:
                                 f"בפועל {amount} ₪ ({pct(amount, salary)})",
                             )
 
-                # 2. טווחים – פנסיה / ביטוח מנהלים / גמל
-                if fund_type in ("1", "2", "3"):
-                    employer = amounts.get("3")
-                    if employer is not None and fund_type == "1":
-                        employer += amounts.get("6", Decimal("0"))
+                # 2. טווחים – פנסיה / גמל (לא רלוונטי לביטוח מנהלים)
+                if fund_type in ("2", "3"):
                     checks = [
                         ("פיצויים", amounts.get("1"), REG19_RANGES["1"]),
-                        ("מעסיק" + (" (כולל אובדן כושר)" if fund_type == "1" and "6" in amounts else ""),
-                         employer, REG19_RANGES["3"]),
+                        ("מעסיק", amounts.get("3"), REG19_RANGES["3"]),
                         ("עובד", amounts.get("2"), REG19_RANGES["2"]),
                     ]
                     for label, amount, (low, high) in checks:
