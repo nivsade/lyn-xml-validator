@@ -12,6 +12,7 @@ from excel_service import build_excel
 from xml_service import (
     build_employee_summary,
     check_contribution_rules,
+    check_payment_readiness,
     extract_contributions,
     extract_fund_deposits,
     load_xsd,
@@ -482,6 +483,38 @@ except Exception as exc:
 
 
 # ============================================================
+# אובדן כושר עבודה לפי דוח המענים (בפורטל בלבד)
+# ============================================================
+
+from aka_service import apply_aka_rates
+
+aka_corrections = apply_aka_rates(
+    fixed_tree,
+    portal_hook.aka_rates(
+        [
+            node.text.strip()
+            for node in fixed_tree.xpath("//*[local-name()='MISPAR-ZIHUY-MAASIK']")
+            if node.text and node.text.strip()
+        ]
+    ),
+)
+
+if aka_corrections:
+    for row in aka_corrections:
+        changes.append(
+            __import__("xml_service").Change(
+                "fixed" if row["סטטוס"] == "תוקן" else "warning",
+                "aka_rate",
+                f"{row['עובד']} | {row['חודש שכר']} | {row['קופה']}",
+                f"{row['שיעור בקובץ']} / {row['סכום לפני']:.2f} ₪",
+                f"{row['שיעור נכון']} / {row['סכום אחרי']:.2f} ₪",
+                f"אובדן כושר לפי {row['מקור']} – {row['סטטוס']}",
+            )
+        )
+    final_errors = validate_xsd(fixed_tree, schema)
+
+
+# ============================================================
 # אסמכתאות העברה -> פרטי תשלום בקובץ
 # ============================================================
 
@@ -609,6 +642,15 @@ change_rows = [
 rule_alerts = check_contribution_rules(
     fixed_tree
 )
+
+# בדיקות תשלום לפני שידור (אחרי האסמכתאות)
+payment_issues = check_payment_readiness(
+    fixed_tree
+)
+payment_errors = [
+    issue for issue in payment_issues
+    if issue["רמה"] == "שגיאה"
+]
 
 
 # ============================================================
@@ -749,6 +791,37 @@ else:
         "ניתן לראות אותן בלשונית השגיאות."
     )
 
+if aka_corrections:
+
+    fixed_aka = [row for row in aka_corrections if row["סטטוס"] == "תוקן"]
+    paid_aka = len(aka_corrections) - len(fixed_aka)
+    st.warning(
+        f"⚠️ אובדן כושר עבודה: {len(fixed_aka)} הפרשות תוקנו לפי השיעור בדוח המענים"
+        + (f", ו-{paid_aka} לא תוקנו כי הכסף כבר הועבר" if paid_aka else "")
+        + ". סכום ההעברה לקופה השתנה בהתאם. "
+        + "בהורדת הקובץ נשלחת התראה לרפרנטית של המעסיק."
+    )
+    st.dataframe(
+        pd.DataFrame(aka_corrections),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+if payment_errors:
+
+    st.error(
+        f"נמצאו {len(payment_errors)} שגיאות תשלום שיחזרו כשגיאה מהיצרן "
+        "(אסמכתא חסרה, לא דווח סכום, תאריך ערך או חשבון קולט חסר). "
+        "מומלץ לצרף אסמכתא לפני השידור. הפירוט בלשונית 'בדיקות תשלום'."
+    )
+
+elif payment_issues:
+
+    st.warning(
+        f"נמצאו {len(payment_issues)} אזהרות תשלום. "
+        "הפירוט בלשונית 'בדיקות תשלום'."
+    )
+
 if rule_alerts:
 
     st.warning(
@@ -832,9 +905,18 @@ else:
 
 with b1:
 
+    # עם שגיאות תשלום – ההורדה דורשת אישור מפורש
+    allow_download = True
+    if payment_errors:
+        allow_download = st.checkbox(
+            "לשדר למרות שגיאות התשלום",
+            value=False,
+            key="allow_payment_errors",
+        )
 
     st.download_button(
         "הורדת XML/DAT מתוקן",
+        disabled=not allow_download,
         data=fixed_xml,
         file_name=correct_dat_filename,
         mime="application/xml",
@@ -851,6 +933,7 @@ with b1:
             "salary_months": raw_months,
             "merged": is_merged,
             "receipts": receipt_uploads,
+            "aka_corrections": aka_corrections,
         },),
     )
     if portal_hook.embedded():
@@ -937,7 +1020,7 @@ with b3:
 # לשוניות
 # ============================================================
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
     [
         "סיכום קופות והפקדות",
         "סיכום עובדים",
@@ -945,6 +1028,7 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
         "תיקונים",
         "שגיאות XSD",
         f"התראות הפרשות ({len(rule_alerts)})",
+        f"בדיקות תשלום ({len(payment_issues)})",
     ]
 )
 
@@ -1126,4 +1210,32 @@ with tab6:
 
         st.success(
             "כל ההפרשות תואמות לתקנה 19 / חוקת הפיצול."
+        )
+
+
+# ============================================================
+# לשונית 7 - בדיקות תשלום
+# ============================================================
+
+with tab7:
+
+    st.caption(
+        "לכל העברת כספים: אסמכתא אמיתית, תאריך ערך, סכום הפקדה שווה לסכום ההפרשות, "
+        "וחשבון קולט של החברה המנהלת. אלה השגיאות הנפוצות ביותר בדוח המענים."
+    )
+
+    if payment_issues:
+
+        st.dataframe(
+            pd.DataFrame(
+                payment_issues
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    else:
+
+        st.success(
+            "פרטי התשלום מלאים ותואמים לסכומי ההפרשות."
         )

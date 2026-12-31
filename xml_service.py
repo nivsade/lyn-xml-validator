@@ -1307,6 +1307,98 @@ def check_contribution_rules(tree) -> list[dict]:
     return alerts
 
 
+# ============================================================
+# בדיקות תשלום לפני שידור
+# (השגיאות הנפוצות בדוח המענים: תשלום לא אותר, לא דווח סכום,
+#  עודף/חוסר תשלום, אסמכתא חסרה, פרטי בנק קולט לא תואמים)
+# ============================================================
+
+PLACEHOLDER_REFERENCES = {"", "0", "1", "00", "000", "0000"}
+
+
+def _block_contributions(block) -> Decimal:
+    total = Decimal("0")
+    for node in _find_all(block, "SCHUM-HAFRASHA"):
+        try:
+            total += Decimal(_text(node))
+        except InvalidOperation:
+            pass
+    return total.quantize(Decimal("0.01"))
+
+
+def check_payment_readiness(tree) -> list[dict]:
+    """
+    בדיקה בלבד. לכל העברת כספים (PirteiHaavaratKsafim) בקובץ:
+    רמה "שגיאה" – כמעט בטוח יחזור כשגיאה מהיצרן; "אזהרה" – כדאי לבדוק.
+    """
+    cent = Decimal("0.01")
+    issues: list[dict] = []
+
+    for idx, block in enumerate(_find_all(tree.getroot(), "PirteiHaavaratKsafim"), start=1):
+        fund_name = next(
+            (_text(_find_direct(k, "SHEM-KUPA-ETZEL-MAASIK")) for k in block
+             if _local_name(k) == "PirteiKupa" and _text(_find_direct(k, "SHEM-KUPA-ETZEL-MAASIK"))),
+            "",
+        ) or _text(_find_direct(block, "KOD-MEZAHE-KUPA-H-P"))
+        months = sorted({_text(n)[:7] for n in _find_all(block, "CHODESH-MASKORET") if _text(n)})
+        months_label = ", ".join(f"{m[5:7]}/{m[:4]}" for m in months)
+
+        def issue(level, check, detail):
+            issues.append({
+                "רמה": level,
+                "העברה": idx,
+                "קופה": fund_name,
+                "חודשי שכר": months_label,
+                "בדיקה": check,
+                "פירוט": detail,
+            })
+
+        contributions = _block_contributions(block)
+        if contributions <= 0:
+            continue  # דיווח סטטוס בלבד, בלי כסף
+
+        def amount_of(tag):
+            try:
+                return Decimal(_text(_find_direct(block, tag)) or "0")
+            except InvalidOperation:
+                return Decimal("0")
+
+        total = amount_of("SCHUM-HAFKADA-KOLEL")
+        to_fund = amount_of("SACH-HAFKADA-KUPA-H-P")
+
+        if total <= 0:
+            issue("שגיאה", "לא דווח סכום התשלום",
+                  f"SCHUM-HAFKADA-KOLEL הוא 0, וסכום ההפרשות {contributions} ₪. יש לצרף אסמכתא.")
+        else:
+            if abs(total - to_fund) > cent:
+                issue("שגיאה", "סכום הפקדה לא עקבי",
+                      f"SCHUM-HAFKADA-KOLEL {total} ₪ ≠ SACH-HAFKADA-KUPA-H-P {to_fund} ₪")
+            diff = (total - contributions).quantize(cent)
+            if abs(diff) > cent:
+                issue("אזהרה", "עודף תשלום" if diff > 0 else "חוסר תשלום",
+                      f"הועבר {total} ₪, סכום ההפרשות {contributions} ₪ (הפרש {diff} ₪)")
+
+        reference = _text(_find_direct(block, "MISPAR-ASMACHTA-LEAHAVARAT-KSAFIM"))
+        if reference.strip("0") in ("", "1") or reference in PLACEHOLDER_REFERENCES:
+            issue("שגיאה", "אסמכתא חסרה",
+                  f"מספר אסמכתא '{reference or 'ריק'}' – היצרן לא יאתר את התשלום. יש לצרף אסמכתא.")
+
+        if not _text(_find_direct(block, "TAARICH-ERECH-HAFKADA-LEKUPA")):
+            issue("שגיאה", "תאריך ערך חסר", "TAARICH-ERECH-HAFKADA-LEKUPA ריק.")
+
+        payee = _digits(_text(_find_direct(block, "MISPAR-CHESHBON-KOLET")))
+        if not payee.strip("0"):
+            issue("שגיאה", "חשבון קולט חסר",
+                  "מספר החשבון של החברה המנהלת הוא 0 – הקופה לא נמצאה ב-accounts.xlsx.")
+
+        payer = _digits(_text(_find_direct(block, "MISPAR-CHESHBON-MAASIK")))
+        if not payer.strip("0"):
+            issue("אזהרה", "חשבון מעסיק חסר",
+                  "מספר חשבון המעסיק הוא 0 – קשה ליצרן לאתר את ההעברה. מתמלא מהאסמכתא.")
+
+    return issues
+
+
 def extract_contributions(tree) -> list[dict]:
     root = tree.getroot()
 
