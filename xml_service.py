@@ -1403,8 +1403,10 @@ def check_payment_readiness(tree) -> list[dict]:
                       f"הועבר {total} ₪, סכום ההפרשות {contributions} ₪ (הפרש {diff} ₪)")
 
         # לפי דוח המענים 11/2026 (שגיאה 43 – "תשלום לא אותר בחשבון יצרן"):
-        # תאריך ערך חסר / 1900 – 73% נכשלו; תאריך ערך ישן מ-45 יום – 55%;
-        # עד 14 יום – 2%. אסמכתא "1"/"000" – 6.7% מול 2.8% עם אסמכתא אמיתית.
+        # תאריך ערך ישן מ-45 יום – 55% נכשלו, עד 14 יום – 2%.
+        # אסמכתא "1"/"000" – 6.7% מול 2.8% עם אסמכתא אמיתית.
+        # (תאריך ערך ריק בדוח המענים כנראה ממולא ע"י הקופה רק כשאיתרה את הכסף,
+        #  ולכן אינו מעיד על הקובץ שנשלח; כאן בודקים את הקובץ עצמו.)
         reference = _text(_find_direct(block, "MISPAR-ASMACHTA-LEAHAVARAT-KSAFIM"))
         if reference.strip("0") in ("", "1") or reference in PLACEHOLDER_REFERENCES:
             issue("אזהרה", "אסמכתא חסרה",
@@ -1417,8 +1419,8 @@ def check_payment_readiness(tree) -> list[dict]:
             value_date = None
         if value_date is None or value_date.year < 2000:
             issue("שגיאה", "תאריך ערך חסר",
-                  f"תאריך ערך '{value_date_text or 'ריק'}' – רוב התשלומים כאלה לא מאותרים אצל היצרן (שגיאה 43). "
-                  "יש לצרף אסמכתא או למלא את תאריך ההעברה בפועל.")
+                  f"תאריך ערך '{value_date_text or 'ריק'}' – בלי תאריך ההעברה בפועל הקופה מתקשה לאתר את הכסף. "
+                  "יש לצרף אסמכתא או למלא את תאריך ההעברה.")
         else:
             age = (date.today() - value_date).days
             if age > 45:
