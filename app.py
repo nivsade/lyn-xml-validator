@@ -488,16 +488,38 @@ except Exception as exc:
 
 from aka_service import apply_aka_rates
 
+aka_rate_rows = portal_hook.aka_rates(
+    [
+        node.text.strip()
+        for node in fixed_tree.xpath("//*[local-name()='MISPAR-ZIHUY-MAASIK']")
+        if node.text and node.text.strip()
+    ]
+)
+
 aka_corrections = apply_aka_rates(
     fixed_tree,
-    portal_hook.aka_rates(
-        [
-            node.text.strip()
-            for node in fixed_tree.xpath("//*[local-name()='MISPAR-ZIHUY-MAASIK']")
-            if node.text and node.text.strip()
-        ]
-    ),
+    aka_rate_rows,
 )
+
+if portal_hook.embedded() and not aka_corrections:
+    # תמיד אומרים מה בדיקת אובדן הכושר עשתה, כדי שיהיה ברור למה אין התראה
+    has_aka = bool(fixed_tree.xpath(
+        "//*[local-name()='PirteiKupa'][*[local-name()='SUG-KUPA']='1']"
+        "//*[local-name()='SUG-HAFRASHA'][.='6']"
+    ))
+    if not has_aka:
+        st.caption("אובדן כושר עבודה: אין בקובץ הפרשה לאובדן כושר בביטוח מנהלים – אין מה לבדוק.")
+    elif not aka_rate_rows:
+        st.info(
+            "אובדן כושר עבודה: לא נמצאו שיעורים בדוחות המענים למעסיק הזה, ולכן לא נבדק. "
+            "אם כבר נקלט דוח מענים, מנהל המערכת צריך לקלוט אותו שוב (לקוחות ← היזונים מהמסלקה) "
+            "כדי שעמודות אובדן הכושר יישמרו."
+        )
+    else:
+        st.caption(
+            f"אובדן כושר עבודה: נבדק מול {len(aka_rate_rows)} שיעורים מדוחות המענים – "
+            "השיעורים בקובץ תואמים, או שהמבוטחים בקובץ לא מופיעים בדוח."
+        )
 
 if aka_corrections:
     for row in aka_corrections:
@@ -626,7 +648,8 @@ if receipt_rows:
 # ============================================================
 
 contribution_rows = extract_contributions(
-    fixed_tree
+    fixed_tree,
+    accounts,
 )
 
 employee_rows = build_employee_summary(

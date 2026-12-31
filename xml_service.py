@@ -1119,7 +1119,10 @@ def fix_regulation_19(root) -> list[Change]:
             return (salary * REG19_RANGES[code][0] / 100).quantize(cent, rounding=ROUND_CEILING)
 
         def high(code):
-            return (salary * REG19_RANGES[code][1] / 100).quantize(cent, rounding=ROUND_FLOOR)
+            value = (salary * REG19_RANGES[code][1] / 100).quantize(cent, rounding=ROUND_FLOOR)
+            if code == "1":  # פיצויים: 8⅓% (שכר ÷ 12) תקין
+                value = max(value, (salary / 12).quantize(cent, rounding=ROUND_HALF_UP))
+            return value
 
         original = dict(amounts)
 
@@ -1179,6 +1182,16 @@ def fix_regulation_19(root) -> list[Change]:
 # התראות: תקנה 19 / חוקת הפיצול / קרן השתלמות
 # ============================================================
 
+# חברות שדוחות גם הפרש של שקלים בודדים בין הסכום לשיעור (פנסיה / השתלמות בלבד)
+STRICT_AMOUNT_COMPANIES = {
+    "512244146": "כלל פנסיה וגמל",
+    "512245812": "מנורה מבטחים פנסיה וגמל",
+    "520019688": "מבטחים (מנורה)",
+    "520027715": "אומגה (מנורה)",
+    "513173393": "אלטשולר שחם",
+}
+STRICT_FUND_TYPES = ("2", "4")
+
 FUND_TYPE_LABELS = {
     "1": "ביטוח מנהלים",
     "2": "קרן פנסיה",
@@ -1191,8 +1204,10 @@ def check_contribution_rules(tree) -> list[dict]:
     """
     בדיקה בלבד (לא משנה את הקובץ). מעבר אחד על הקובץ – לא מאט את התיקון.
 
-    1. הסכום תואם לשיעור המדווח (SCHUM מול SACHAR × SHIUR) –
-       תופס מקרים שהאחוז תקין אבל הסכום לא.
+    1. הסכום תואם לשיעור המדווח (SCHUM מול SACHAR × SHIUR) – רק בפנסיה /
+       השתלמות של כלל, מנורה ואלטשולר, שדוחות גם הפרש של שקלים בודדים.
+       אצל השאר הפרש קטן לא מעניין – בפנסיה וגמל נבדק רק אם האחוז בפועל
+       יצא מהטווח (סעיף 2).
     2. פנסיה / גמל, לפי האחוז בפועל (סכום ÷ שכר):
        פיצויים 6%–8.33%, מעסיק 6.5%–7.5%, עובד 6%–7%.
        לא נבדק בביטוח מנהלים.
@@ -1207,6 +1222,11 @@ def check_contribution_rules(tree) -> list[dict]:
 
     for kupa in _find_all(tree.getroot(), "PirteiKupa"):
         fund_type = _text(_find_direct(kupa, "SUG-KUPA"))
+        transfer = kupa.getparent()
+        company_id = _text(_find_direct(transfer, "KOD-MEZAHE-KUPA-H-P"))[:9] if transfer is not None else ""
+        strict = fund_type in STRICT_FUND_TYPES and company_id in STRICT_AMOUNT_COMPANIES
+        # הפרש של שקלים בודדים ביחס 1:3 בהשתלמות – רק אצל החברות המחמירות
+        ratio_tolerance = tolerance if strict else Decimal("5")
         fund_name = _text(_find_direct(kupa, "SHEM-KUPA-ETZEL-MAASIK")) or FUND_TYPE_LABELS.get(fund_type, "")
 
         for person in kupa:
@@ -1255,13 +1275,14 @@ def check_contribution_rules(tree) -> list[dict]:
                         rate = Decimal(_text(_find_direct(pizul, "SHIUR-HAFRASHA")))
                     except InvalidOperation:
                         rate = None
-                    if rate:
+                    if rate and strict:
                         expected = (salary * rate / 100).quantize(cent, rounding=ROUND_HALF_UP)
-                        # השיעור מדווח בשתי ספרות, לכן מתירים את סטיית העיגול שלו
-                        allowed = max(tolerance, salary * Decimal("0.00005") + cent)
-                        if abs(amount - expected) > allowed:
+                        candidates = [expected]
+                        if rate == Decimal("8.33"):
+                            candidates.append((salary / 12).quantize(cent, rounding=ROUND_HALF_UP))  # 8⅓%
+                        if all(abs(amount - c) > tolerance for c in candidates):
                             alert(
-                                "סכום לא תואם לשיעור",
+                                f"סכום לא תואם לשיעור ({STRICT_AMOUNT_COMPANIES[company_id]})",
                                 f"{label}: שיעור מדווח {rate}% → צפוי {expected} ₪, "
                                 f"בפועל {amount} ₪ ({pct(amount, salary)})",
                             )
@@ -1278,6 +1299,8 @@ def check_contribution_rules(tree) -> list[dict]:
                             continue
                         min_amount = (salary * low / 100).quantize(cent, rounding=ROUND_CEILING)
                         max_amount = (salary * high / 100).quantize(cent, rounding=ROUND_FLOOR)
+                        if label == "פיצויים":  # 8⅓% (שכר ÷ 12) תקין
+                            max_amount = max(max_amount, (salary / 12).quantize(cent, rounding=ROUND_HALF_UP))
                         if amount < min_amount - cent or amount > max_amount + cent:
                             alert(
                                 "מחוץ לטווח תקנה 19 / חוקת הפיצול",
@@ -1291,12 +1314,12 @@ def check_contribution_rules(tree) -> list[dict]:
                     employer = amounts.get("3")
                     if employer is not None:
                         max_employer = (salary * Decimal("7.5") / 100).quantize(cent, rounding=ROUND_FLOOR)
-                        if employer > max_employer + cent:
+                        if employer > max_employer + (cent if strict else ratio_tolerance):
                             alert(
                                 "קרן השתלמות – מעל 7.5%",
                                 f"מעסיק: {employer} ₪ = {pct(employer, salary)} (מקסימום {max_employer} ₪)",
                             )
-                    if employer is not None and employee is not None and abs(employer - employee * 3) > tolerance:
+                    if employer is not None and employee is not None and abs(employer - employee * 3) > ratio_tolerance:
                         alert(
                             "קרן השתלמות – יחס שונה מ-1:3",
                             f"עובד {employee} ₪ ({pct(employee, salary)}) | "
@@ -1399,11 +1422,27 @@ def check_payment_readiness(tree) -> list[dict]:
     return issues
 
 
-def extract_contributions(tree) -> list[dict]:
+def fund_display_name(transfer_block, kupa, accounts=None) -> str:
+    """שם הקופה / בית ההשקעות לתצוגה, למשל "כלל פנסיה": קודם מ-accounts.xlsx, אחרת מהקובץ."""
+    if accounts and transfer_block is not None:
+        from account_lookup import find_account
+
+        company_id, fund_number = parse_fund_identifier(
+            _text(_find_direct(transfer_block, "KOD-MEZAHE-KUPA-H-P"))
+        )
+        account = find_account(accounts, company_id=company_id, fund_number=fund_number) if company_id else None
+        name = str((account or {}).get("שם קופה") or "").strip()
+        if name and name.lower() != "nan":
+            return name
+    return _text(_find_direct(kupa, "SHEM-KUPA-ETZEL-MAASIK")) if kupa is not None else ""
+
+
+def extract_contributions(tree, accounts=None) -> list[dict]:
     root = tree.getroot()
 
     rows: list[dict] = []
     row_number = 0
+    fund_names: dict[int, str] = {}
 
     for person in _find_all(
         root,
@@ -1429,6 +1468,13 @@ def extract_contributions(tree) -> list[dict]:
                 "MISPAR-MEZAHE",
             )
         )
+
+        kupa = person.getparent()
+        if id(kupa) not in fund_names:
+            fund_names[id(kupa)] = fund_display_name(
+                kupa.getparent() if kupa is not None else None, kupa, accounts
+            )
+        fund_name = fund_names[id(kupa)]
 
         salary_blocks = person.xpath(
             "./*[local-name()='ChodeshMaskoretVestatusOved']"
@@ -1489,6 +1535,7 @@ def extract_contributions(tree) -> list[dict]:
                         "מספר רשומה": row_number,
                         "שם עובד": f"{first} {last}".strip(),
                         "ת.ז": person_id,
+                        "קופה": fund_name,
                         "חודש שכר": month,
                         "שכר מדווח": float(
                             salary or 0
@@ -1522,6 +1569,7 @@ def build_employee_summary(
         key = (
             row["שם עובד"],
             row["ת.ז"],
+            row.get("קופה", ""),
             row["חודש שכר"],
             row["שכר מדווח"],
             row["הפקדה אחרונה"],
@@ -1531,6 +1579,7 @@ def build_employee_summary(
             grouped[key] = {
                 "שם עובד": row["שם עובד"],
                 "ת.ז": row["ת.ז"],
+                "קופה": row.get("קופה", ""),
                 "חודש שכר": row["חודש שכר"],
                 "שכר מדווח": row["שכר מדווח"],
                 "הפקדה אחרונה": row["הפקדה אחרונה"],
@@ -1560,8 +1609,8 @@ def build_employee_summary(
             "הפרשות אחרות",
         )
 
-        grouped[key][target] += amount
-        grouped[key]["סה״כ הפרשות"] += amount
+        grouped[key][target] = round(grouped[key][target] + amount, 2)
+        grouped[key]["סה״כ הפרשות"] = round(grouped[key]["סה״כ הפרשות"] + amount, 2)
 
     return list(
         grouped.values()
